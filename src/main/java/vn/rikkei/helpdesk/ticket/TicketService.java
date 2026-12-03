@@ -1,6 +1,9 @@
 package vn.rikkei.helpdesk.ticket;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.springframework.data.domain.PageRequest;
@@ -19,10 +22,17 @@ public class TicketService {
 
     /** Các bước chuyển trạng thái được phép. */
     static final Map<String, List<String>> CHUYEN = Map.of(
-            "OPEN", List.of("IN_PROGRESS", "CLOSED"),
+            "OPEN", List.of("IN_PROGRESS"),
             "IN_PROGRESS", List.of("RESOLVED"),
             "RESOLVED", List.of("CLOSED", "IN_PROGRESS"),
             "CLOSED", List.of());
+
+    /** SLA tối đa (giờ) theo mức ưu tiên. */
+    static final Map<String, Integer> SLA_HOURS = Map.of(
+            "URGENT", 4,
+            "HIGH", 24,
+            "MEDIUM", 72,
+            "LOW", 168);
 
     private final TicketRepository ticketRepository;
 
@@ -35,7 +45,7 @@ public class TicketService {
         if (page < 0 || size < 1 || size > 50) {
             throw new BadRequestException("page phải >= 0, size từ 1 đến 50");
         }
-        PageRequest p = PageRequest.of(page, size, Sort.by("createdAt").ascending().and(Sort.by("id").ascending()));
+        PageRequest p = PageRequest.of(page, size, Sort.by("createdAt").descending().and(Sort.by("id").descending()));
         return PageResponse.from(ticketRepository.search(status, priority, p).map(TicketResponse::from));
     }
 
@@ -62,13 +72,74 @@ public class TicketService {
                     "Không chuyển được từ " + t.getStatus() + " sang " + moi);
         }
         t.setStatus(moi);
-        if (moi.equals("CLOSED")) {
+        if (moi.equals("RESOLVED")) {
             t.setResolvedAt(LocalDateTime.now().withNano(0));
         }
         if (moi.equals("IN_PROGRESS")) {
             t.setResolvedAt(null);
         }
         return TicketResponse.from(t);
+    }
+
+    public TicketResponse assign(Long id, String assignee) {
+        Ticket t = tim(id);
+        if ("RESOLVED".equals(t.getStatus()) || "CLOSED".equals(t.getStatus())) {
+            throw new BusinessException(HttpStatus.CONFLICT, "INVALID_STATE",
+                    "Không thể phân công yêu cầu ở trạng thái " + t.getStatus());
+        }
+        if ("OPEN".equals(t.getStatus())) {
+            t.setStatus("IN_PROGRESS");
+        }
+        t.setAssignee(assignee.trim().toLowerCase());
+        return TicketResponse.from(t);
+    }
+
+    @Transactional(readOnly = true)
+    public List<SlaBreachResponse> getSlaBreaches() {
+        LocalDateTime now = LocalDateTime.now();
+        List<Ticket> activeTickets = ticketRepository.findByStatusIn(List.of("OPEN", "IN_PROGRESS"));
+        return activeTickets.stream()
+                .map(t -> {
+                    int slaHours = SLA_HOURS.getOrDefault(t.getPriority(), 72);
+                    long hoursOpen = Duration.between(t.getCreatedAt(), now).toHours();
+                    return new SlaBreachResponse(
+                            t.getId(),
+                            t.getSubject(),
+                            t.getPriority(),
+                            t.getStatus(),
+                            t.getCreatedAt(),
+                            hoursOpen,
+                            slaHours);
+                })
+                .filter(r -> r.hoursOpen() > r.slaHours())
+                .sorted(Comparator.comparingLong((SlaBreachResponse r) -> r.hoursOpen() - r.slaHours())
+                        .reversed()
+                        .thenComparing(SlaBreachResponse::id))
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public TicketStatsResponse getStats() {
+        List<Ticket> all = ticketRepository.findAll();
+
+        Map<String, Long> byStatus = new LinkedHashMap<>();
+        byStatus.put("OPEN", 0L);
+        byStatus.put("IN_PROGRESS", 0L);
+        byStatus.put("RESOLVED", 0L);
+        byStatus.put("CLOSED", 0L);
+
+        Map<String, Long> byPriority = new LinkedHashMap<>();
+        byPriority.put("LOW", 0L);
+        byPriority.put("MEDIUM", 0L);
+        byPriority.put("HIGH", 0L);
+        byPriority.put("URGENT", 0L);
+
+        for (Ticket t : all) {
+            byStatus.computeIfPresent(t.getStatus(), (k, v) -> v + 1);
+            byPriority.computeIfPresent(t.getPriority(), (k, v) -> v + 1);
+        }
+
+        return new TicketStatsResponse(all.size(), byStatus, byPriority);
     }
 
     Ticket tim(Long id) {
